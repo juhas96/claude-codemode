@@ -11,12 +11,16 @@ const catalog = [
   { name: 'mcp__fixture__double', description: 'Double an integer', mcp: true },
 ];
 
-function setup(on: On, result: WorkerResult = { ok: true, text: 'selected', state: { saved: 1 }, images: [], wall_time_ms: 1 }) {
+function setup(on: On, result: WorkerResult = { ok: true, text: 'selected', state: { saved: 1 }, images: [], wall_time_ms: 1 }, mockStore = true) {
   const saved: OpEventOf['store.set'][] = [];
   on('tool.list', () => ({ value: catalog }));
   on('session.id', () => ({ value: 'test-session' }));
   on('store.get', () => ({ value: {} }));
-  on('store.set', (_, e) => { saved.push(e); return { value: undefined }; });
+  if (mockStore) {
+    on('store.set', (_, e) => { saved.push(e); return { value: undefined }; });
+    on('store.delete', () => ({ value: undefined }));
+    on('store.keys', () => ({ value: [] }));
+  }
   on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(result), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }));
   on('http.fetch', () => ({ value: { ok: true, status: 200, headers: {}, text: '{"requests":[]}' } }));
   return saved;
@@ -123,6 +127,8 @@ function bridge(on: On, request: { kind: string; name: string; args: Record<stri
   on('session.id', () => ({ value: 'bridge-session' }));
   on('store.get', () => ({ value: {} }));
   on('store.set', () => ({ value: undefined }));
+  on('store.delete', () => ({ value: undefined }));
+  on('store.keys', () => ({ value: [] }));
   on('process.run', async () => ({ value: await new Promise<ProcessRunResult>(resolve => { finish = resolve; }) }));
   on('tool.call', (_, e) => {
     calls.push({ tool: e.tool, ...('value' in e ? { value: e.value } : {}) });
@@ -202,6 +208,8 @@ function gatedWorker(on: On) {
   on('session.id', () => ({ value: 'shared-session' }));
   on('store.get', () => ({ value: {} }));
   on('store.set', (_, e) => { savedKeys.push(e.key); return { value: undefined }; });
+  on('store.delete', () => ({ value: undefined }));
+  on('store.keys', () => ({ value: [] }));
   on('process.run', async (_, e) => {
     const { code } = JSON.parse(String(e.init?.stdin ?? '{}'));
     await new Promise<void>(open => { gates.push({ code, open }); });
@@ -255,4 +263,38 @@ test('invalid input is refused before anything runs', async ($, on) => {
   setup(on);
   const answer = await $.tool.call({ tool: 'mcp__codemode__execute', code: 'x', timeout_ms: 400000 });
   expect(answer.deny).toBe('Codemode: timeout_ms must be an integer between 100 and 300000. Nothing ran.');
+});
+
+function cappedStore(on: On, keys: string[], cap: number) {
+  const store = new Map<string, unknown>(keys.map(key => [key, { old: true }]));
+  on('store.delete', (_, e) => { store.delete(e.key); return { value: undefined }; });
+  on('store.keys', () => ({ value: [...store.keys()] }));
+  on('store.set', (_, e) => {
+    if (!store.has(e.key) && store.size >= cap) return { deny: 'the store would be 4194316 characters, over the 4194304 limit' };
+    store.set(e.key, e.value);
+    return { value: undefined };
+  });
+  return store;
+}
+
+test('a full store drops the least recently written sessions', async ($, on) => {
+  setup(on, undefined, false);
+  const store = cappedStore(on, ['session:oldest', 'session:older', 'session:newer'], 2);
+  const answer = await $.tool.call({ tool: 'mcp__codemode__execute', code: 'x' });
+  expect(answer.deny).toBeUndefined();
+  expect([...store.keys()]).toEqual(['session:newer', 'session:test-session']);
+});
+
+test('a session that writes again moves to the end of the eviction order', async ($, on) => {
+  setup(on, undefined, false);
+  const store = cappedStore(on, ['session:test-session', 'session:other'], 2);
+  await $.tool.call({ tool: 'mcp__codemode__execute', code: 'x' });
+  expect([...store.keys()]).toEqual(['session:other', 'session:test-session']);
+});
+
+test('an empty state leaves no key behind', async ($, on) => {
+  setup(on, { ok: true, text: '', state: {}, images: [], wall_time_ms: 1 }, false);
+  const store = cappedStore(on, ['session:test-session', 'session:other'], 2);
+  await $.tool.call({ tool: 'mcp__codemode__execute', code: 'x' });
+  expect([...store.keys()]).toEqual(['session:other']);
 });

@@ -149,6 +149,20 @@ async function acquire(key, signal) {
   return { lifecycle: scope.lifecycle, release: () => { if (scopes.get(key) === scope) scopes.delete(key); release(); } };
 }
 
+// The host caps the whole store at 4 MiB and every session adds a key, so a full store drops the
+// least recently written sessions. Deleting first moves this key to the end of keys().
+async function saveState($, key, state) {
+  await $.store.delete(key);
+  if (!Object.keys(state).length) return;
+  for (const oldest of [...await $.store.keys(), undefined]) {
+    try { return await $.store.set(key, state); }
+    catch (error) {
+      if (!oldest || !/over the \d+ limit/.test(error.message)) throw error;
+      await $.store.delete(oldest);
+    }
+  }
+}
+
 async function runScript($, input, signal) {
   const session = await $.session.id();
   const { lifecycle, release } = await acquire(scopeKey(session, input.agentId), signal);
@@ -205,7 +219,7 @@ async function runScript($, input, signal) {
     if (process.isStdoutTruncated) throw new Error('Worker response exceeded Claude Code\'s process output limit');
     const result = parseJson(process.stdout);
     if (process.exitCode && result.ok) throw new Error(process.stderr || 'Worker failed');
-    if (result.ok) await $.store.set(stateKey, result.state);
+    if (result.ok) await saveState($, stateKey, result.state);
     delete result.state;
     return result;
   } finally {
