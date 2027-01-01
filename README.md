@@ -165,18 +165,69 @@ Store writes commit **only if the script succeeds**. State persists under the Cl
 
 This implements the useful codemode orchestration features, not full codemode parity: `models` helpers, branch-history state restoration, raw-JavaScript tool input, and configurable inline declaration budgets are not implemented. `mode: only` defers native tools behind ToolSearch rather than hiding them as pi does, and managed policies can disable mods/process/network APIs. Windows, cloud-only runtimes, and non-CLI surfaces are not supported by this implementation.
 
-## Tests
+## Verification
+
+Node 22+ is required. Run `npm ci` first. The stages below are distinct: a
+passing unit test does not prove the committed `dist/` is current, and neither
+proves the plugin loads in a real Claude Code session. CI
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the unit tests,
+the distribution-consistency check, strict validation, and the plugin tests
+on every push and pull request. It does **not** run `test:integration` or
+`test:all`.
+
+### 1. Local tests
 
 ```sh
 npm test                 # QuickJS isolation, limits, concurrency, store, private socket
-npm run test:plugin      # Native mod test kit: registration, RPC, permissions, output shapes
-npm run test:integration # Real native/MCP calls, cancellation, deny rules, images, resumed state
-npm run test:all         # Build, everything above, and strict plugin validation
 ```
 
-CI (`.github/workflows/ci.yml`) runs the unit tests, checks that `dist/` matches a fresh build, and runs the plugin tests and strict validation on every push and pull request.
+For one behavior, run its test file directly, e.g.
+`node --test tests/sandbox.test.mjs`. These tests use the test-only probe
+plugin and a local fixture MCP server: **no model requests, external
+services, or API charges**.
 
-The automated suite invokes the agent tool through a test-only probe plugin and a local fixture MCP server: **no model requests, external services, or API charges**. A separate live-model smoke check was also performed during development to verify that Claude can call the registered tool and receives only the selected output.
+### 2. Regenerated distribution consistency
+
+Installed plugins run `dist/` as committed, so `dist/` must be rebuilt and
+committed whenever `runtime/` changes:
+
+```sh
+npm run build
+git diff --exit-code -- dist
+```
+
+CI runs the same pair. Stale generated output is detected when a rebuild
+changes `dist/` against the committed tree: the `git diff --exit-code` step
+fails. A build that only succeeds locally is not proof — the check is the
+rebuild followed by the diff.
+
+### 3. Validation
+
+```sh
+npm run validate        # claude plugin validate --strict .
+```
+
+Requires the Claude Code CLI (`npm install -g @anthropic-ai/claude-code@2.1.325`
+in CI). Passing validation does not prove the plugin loads or behaves in a
+session; it checks manifest and plugin shape only.
+
+### 4. Plugin integration
+
+```sh
+npm run test:plugin      # Native mod test kit: registration, RPC, permissions, output shapes
+npm run test:integration # Real native/MCP calls, cancellation, deny rules, images, resumed state
+```
+
+`test:plugin` is in CI (with the pinned CLI above). `test:integration` is
+local-only: it drives real `claude -p` sessions, so it needs a logged-in
+Claude Code session and is not a CI gate. `npm run test:all` runs the build,
+unit tests, plugin tests, integration tests, and validation together.
+
+Escalate from `npm test` when a change touches `dist/`, `runtime/`, `hooks/`,
+or `.claude-plugin/` — run the full `test:all` locally before relying on it.
+A separate live-model smoke check was also performed during development to
+verify that Claude can call the registered tool and receives only the selected
+output; that is not part of the automated stages above.
 
 ## Implementation
 
