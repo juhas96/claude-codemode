@@ -11,12 +11,17 @@ const catalog = [
   { name: 'mcp__fixture__double', description: 'Double an integer', mcp: true },
 ];
 
-function setup(on: On, result: WorkerResult = { ok: true, text: 'selected', state: { saved: 1 }, images: [], wall_time_ms: 1 }) {
+function setup(on: On, result: WorkerResult = { ok: true, text: 'selected', state: { saved: 1 }, images: [], wall_time_ms: 1 }, mockStore = true) {
   const saved: OpEventOf['store.set'][] = [];
   on('tool.list', () => ({ value: catalog }));
   on('session.id', () => ({ value: 'test-session' }));
-  on('store.get', () => ({ value: {} }));
-  on('store.set', (_, e) => { saved.push(e); return { value: undefined }; });
+  on('clock.now', () => ({ value: 100 }));
+  if (mockStore) {
+    on('store.get', () => ({ value: {} }));
+    on('store.set', (_, e) => { saved.push(e); return { value: undefined }; });
+    on('store.delete', () => ({ value: undefined }));
+    on('store.keys', () => ({ value: [] }));
+  }
   on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(result), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }));
   on('http.fetch', () => ({ value: { ok: true, status: 200, headers: {}, text: '{"requests":[]}' } }));
   return saved;
@@ -100,7 +105,7 @@ test('custom tool returns Claude-compatible content blocks and commits state', a
   const answer = await $.tool.call({ tool: 'mcp__codemode__execute', code: 'return 1' });
   expect(answer.result).toEqual([{ type: 'text', text: 'Script completed (1 ms)\nselected' }]);
   expect(saved[0]?.key).toBe('session:test-session');
-  expect(saved[0]?.value).toEqual({ saved: 1 });
+  expect(saved[0]?.value).toEqual({ saved: 1, 'codemode:savedAt': expect.any(Number) });
 });
 
 test('script errors preserve partial output, mark the call failed, and do not save state', async ($, on) => {
@@ -121,8 +126,11 @@ function bridge(on: On, request: { kind: string; name: string; args: Record<stri
   const calls: { tool: string; value?: unknown }[] = [], replies: Reply[] = [];
   on('tool.list', () => ({ value: catalog }));
   on('session.id', () => ({ value: 'bridge-session' }));
+  on('clock.now', () => ({ value: 100 }));
   on('store.get', () => ({ value: {} }));
   on('store.set', () => ({ value: undefined }));
+  on('store.delete', () => ({ value: undefined }));
+  on('store.keys', () => ({ value: [] }));
   on('process.run', async () => ({ value: await new Promise<ProcessRunResult>(resolve => { finish = resolve; }) }));
   on('tool.call', (_, e) => {
     calls.push({ tool: e.tool, ...('value' in e ? { value: e.value } : {}) });
@@ -200,8 +208,11 @@ function gatedWorker(on: On) {
   const gates: Gate[] = [], savedKeys: string[] = [];
   on('tool.list', () => ({ value: catalog }));
   on('session.id', () => ({ value: 'shared-session' }));
+  on('clock.now', () => ({ value: 100 }));
   on('store.get', () => ({ value: {} }));
   on('store.set', (_, e) => { savedKeys.push(e.key); return { value: undefined }; });
+  on('store.delete', () => ({ value: undefined }));
+  on('store.keys', () => ({ value: [] }));
   on('process.run', async (_, e) => {
     const { code } = JSON.parse(String(e.init?.stdin ?? '{}'));
     await new Promise<void>(open => { gates.push({ code, open }); });
@@ -255,4 +266,78 @@ test('invalid input is refused before anything runs', async ($, on) => {
   setup(on);
   const answer = await $.tool.call({ tool: 'mcp__codemode__execute', code: 'x', timeout_ms: 400000 });
   expect(answer.deny).toBe('Codemode: timeout_ms must be an integer between 100 and 300000. Nothing ran.');
+});
+
+const MiB = 1024 * 1024;
+const at = (savedAt: number, chars: number) => ({ big: 'x'.repeat(chars), 'codemode:savedAt': savedAt });
+
+// The host's cap: a set that would take the whole store past 4 MiB is refused.
+function cappedStore(on: On, initial: [string, unknown][], refuse?: string) {
+  const store = new Map<string, unknown>(initial);
+  on('store.get', (_, e) => ({ value: store.get(e.key) }));
+  on('store.delete', (_, e) => { store.delete(e.key); return { value: undefined }; });
+  on('store.keys', () => ({ value: [...store.keys()] }));
+  on('store.set', (_, e) => {
+    const next = new Map(store).set(e.key, e.value);
+    const size = JSON.stringify(Object.fromEntries(next)).length;
+    if (refuse) return { deny: refuse };
+    if (size > 4 * MiB) return { deny: `the store would be ${size} characters, over the 4194304 limit` };
+    store.set(e.key, e.value);
+    return { value: undefined };
+  });
+  return store;
+}
+
+const run = { tool: 'mcp__codemode__execute', code: 'x' } as const;
+const big: WorkerResult = { ok: true, text: '', state: { big: 'y'.repeat(MiB) }, images: [], wall_time_ms: 1 };
+
+test('a full store drops empty states, then the longest unsaved, until half is free', async ($, on) => {
+  setup(on, big, false);
+  const store = cappedStore(on, [['session:newest', at(3, MiB)], ['session:empty', {}], ['session:middle', at(2, MiB)], ['session:legacy', { big: 'x'.repeat(MiB) }], ['session:oldest', at(1, MiB - 1000)]]);
+  const answer = await $.tool.call(run);
+  expect(answer.deny).toBeUndefined();
+  expect([...store.keys()]).toEqual(['session:newest', 'session:test-session']);
+});
+
+test('a write that fails for another reason keeps the previous state', async ($, on) => {
+  setup(on, undefined, false);
+  const store = cappedStore(on, [['session:test-session', { kept: 1 }], ['session:other', { a: 1 }]], 'could not lock the store');
+  const answer = await $.tool.call(run);
+  expect(answer.deny).toContain('could not lock the store');
+  expect([...store]).toEqual([['session:test-session', { kept: 1 }], ['session:other', { a: 1 }]]);
+});
+
+test('a state saved during eviction is kept', async ($, on) => {
+  setup(on, big, false);
+  let reads = 0;
+  // The second read of session:a is the check right before its delete.
+  on('store.get', (_, e) => ({ value: e.key === 'session:a' ? at(++reads > 1 ? 9 : 1, MiB) : store.get(e.key) }));
+  const store = new Map<string, unknown>([['session:a', 0], ['session:b', at(2, 2 * MiB)]]);
+  on('store.delete', (_, e) => { store.delete(e.key); return { value: undefined }; });
+  on('store.keys', () => ({ value: [...store.keys()] }));
+  let full = true;
+  on('store.set', () => { if (full) { full = false; return { deny: 'the store would be 9 characters, over the 4194304 limit' }; } return { value: undefined }; });
+  await $.tool.call(run);
+  expect([...store.keys()]).toEqual(['session:a']);
+});
+
+test('the timestamp stays out of the script state', async ($, on) => {
+  const states: unknown[] = [];
+  on('tool.list', () => ({ value: catalog }));
+  on('session.id', () => ({ value: 'test-session' }));
+  cappedStore(on, [['session:test-session', { mine: 1, 'codemode:savedAt': 5 }]]);
+  on('process.run', (_, e) => {
+    states.push(JSON.parse(String(e.init?.stdin ?? '{}')).state);
+    return { value: { exitCode: 0, stdout: JSON.stringify({ ok: true, text: '', state: {}, images: [], wall_time_ms: 1 }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } };
+  });
+  on('http.fetch', () => ({ value: { ok: true, status: 200, headers: {}, text: '{"requests":[]}' } }));
+  await $.tool.call(run);
+  expect(states).toEqual([{ mine: 1 }]);
+});
+
+test('an empty state leaves no key behind', async ($, on) => {
+  setup(on, { ok: true, text: '', state: {}, images: [], wall_time_ms: 1 }, false);
+  const store = cappedStore(on, [['session:test-session', { old: 1 }], ['session:other', { a: 1 }]]);
+  await $.tool.call(run);
+  expect([...store.keys()]).toEqual(['session:other']);
 });

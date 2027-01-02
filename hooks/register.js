@@ -149,6 +149,47 @@ async function acquire(key, signal) {
   return { lifecycle: scope.lifecycle, release: () => { if (scopes.get(key) === scope) scopes.delete(key); release(); } };
 }
 
+// Kept beside the script's own keys, so a plugin version without eviction still reads the state.
+const SAVED_AT = 'codemode:savedAt';
+// The host caps the store at 4 MiB. Freeing half leaves room for a 1 MiB state and many later saves.
+const KEEP_CHARS = 2 * 1024 * 1024;
+
+async function loadState($, key) {
+  const { [SAVED_AT]: _, ...state } = (await $.store.get(key)) ?? {};
+  return state;
+}
+
+// One set, so a failed write leaves the previous state in place.
+async function saveState($, key, state) {
+  if (!Object.keys(state).length) return $.store.delete(key);
+  const value = { ...state, [SAVED_AT]: await $.clock.now() };
+  try { return await $.store.set(key, value); }
+  catch (error) { if (!/over the \d+ limit/.test(error.message)) throw error; }
+  await evict($, key);
+  return $.store.set(key, value);
+}
+
+// Drops empty states, then the longest unsaved. Values from before SAVED_AT count as oldest.
+async function evict($, ownKey) {
+  const entries = [];
+  let chars = 0;
+  for (const key of await $.store.keys()) {
+    if (key === ownKey) continue;
+    const value = (await $.store.get(key)) ?? {};
+    const size = key.length + JSON.stringify(value).length;
+    chars += size;
+    entries.push({ key, size, savedAt: value[SAVED_AT] ?? 0, empty: !Object.keys(value).length });
+  }
+  entries.sort((a, b) => b.empty - a.empty || a.savedAt - b.savedAt);
+  for (const { key, size, savedAt, empty } of entries) {
+    if (!empty && chars <= KEEP_CHARS) return;
+    // Another session may have saved since the scan.
+    if (((await $.store.get(key))?.[SAVED_AT] ?? 0) !== savedAt) continue;
+    await $.store.delete(key);
+    chars -= size;
+  }
+}
+
 async function runScript($, input, signal) {
   const session = await $.session.id();
   const { lifecycle, release } = await acquire(scopeKey(session, input.agentId), signal);
@@ -164,7 +205,7 @@ async function runScript($, input, signal) {
   signal.addEventListener('abort', cancel, { once: true });
   try {
     const catalog = catalogOf(await $.tool.list());
-    const state = (await $.store.get(stateKey)) ?? {};
+    const state = await loadState($, stateKey);
     const { code, timeout_ms, max_output_tokens } = input;
     const worker = $.process.run(['node', `${$.plugin.root}/dist/worker.mjs`], {
       stdin: JSON.stringify({ code, timeout_ms, max_output_tokens, catalog, state, token, socketPath }), timeoutMs: 310000,
@@ -205,7 +246,7 @@ async function runScript($, input, signal) {
     if (process.isStdoutTruncated) throw new Error('Worker response exceeded Claude Code\'s process output limit');
     const result = parseJson(process.stdout);
     if (process.exitCode && result.ok) throw new Error(process.stderr || 'Worker failed');
-    if (result.ok) await $.store.set(stateKey, result.state);
+    if (result.ok) await saveState($, stateKey, result.state);
     delete result.state;
     return result;
   } finally {
